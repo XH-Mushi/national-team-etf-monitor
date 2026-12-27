@@ -73,25 +73,32 @@ def build_daily_panel(
     m["name"] = m["code"].map(lambda c: ETF_MAP.get(c, {}).get("name", c))
     m["index_group"] = m["code"].map(lambda c: ETF_MAP.get(c, {}).get("index_group", "其他"))
 
-    # 按交易日汇总核心池指标
+    # 按交易日汇总核心池指标（向量化 groupby 聚合，替代逐日 Python apply）
     sync_th = EOD_THRESHOLDS["single_etf_sync_yi"]
+    m["_is_buy_sync"] = m["flow_yi"] >= sync_th
+    m["_is_sell_sync"] = m["flow_yi"] <= -sync_th
 
-    def agg_day(g: pd.DataFrame) -> pd.Series:
-        buy_g = g[g["flow_yi"] >= sync_th]
-        sell_g = g[g["flow_yi"] <= -sync_th]
-        return pd.Series({
-            "total_flow_yi": g["flow_yi"].sum(),
-            "core_amount_yi": g["amount"].sum() / 1e8,
-            "etf_count": len(g),
-            "buy_etf_cnt": len(buy_g),
-            "buy_mgr_cnt": buy_g["manager"].nunique(),
-            "sell_etf_cnt": len(sell_g),
-            "sell_mgr_cnt": sell_g["manager"].nunique(),
-            "max_buy_yi": g["flow_yi"].max(),
-            "max_sell_yi": g["flow_yi"].min(),
-        })
-
-    daily = m.groupby("date", as_index=False).apply(agg_day, include_groups=False).sort_values("date").reset_index(drop=True)
+    g = m.groupby("date", sort=True)
+    # 逐组求和沿用 pandas Series.sum 的原始累加顺序/算法，保证与旧版逐日 apply 的结果逐位一致
+    _series_sum = lambda s: pd.Series(s.to_numpy()).sum()
+    daily = pd.DataFrame({
+        "total_flow_yi": g["flow_yi"].agg(_series_sum),
+        "core_amount_yi": g["amount"].agg(_series_sum) / 1e8,
+        "etf_count": g["flow_yi"].size(),
+        "buy_etf_cnt": g["_is_buy_sync"].sum(),
+        "sell_etf_cnt": g["_is_sell_sync"].sum(),
+        "max_buy_yi": g["flow_yi"].max(),
+        "max_sell_yi": g["flow_yi"].min(),
+    })
+    daily["buy_mgr_cnt"] = m[m["_is_buy_sync"]].groupby("date")["manager"].nunique()
+    daily["sell_mgr_cnt"] = m[m["_is_sell_sync"]].groupby("date")["manager"].nunique()
+    daily[["buy_mgr_cnt", "sell_mgr_cnt"]] = daily[["buy_mgr_cnt", "sell_mgr_cnt"]].fillna(0)
+    # 与原 groupby.apply 输出保持一致的列顺序与浮点类型
+    cols = ["total_flow_yi", "core_amount_yi", "etf_count", "buy_etf_cnt", "buy_mgr_cnt",
+            "sell_etf_cnt", "sell_mgr_cnt", "max_buy_yi", "max_sell_yi"]
+    daily = daily[cols].astype(float).reset_index()
+    daily["date"] = daily["date"].astype(str)
+    m = m.drop(columns=["_is_buy_sync", "_is_sell_sync"])
 
     # 合并沪深300行情（当日涨跌幅、近20日涨跌幅）
     hs = hs300_df[["date", "close"]].copy().sort_values("date").reset_index(drop=True)
@@ -106,8 +113,8 @@ def build_daily_panel(
     daily["flow_zscore"] = (daily["total_flow_yi"] - roll_mean) / roll_std
     daily["flow_zscore"] = daily["flow_zscore"].fillna(0.0)
 
-    # 逐日分类
-    daily["behavior"] = daily.apply(classify_eod_row, axis=1)
+    # 逐日分类（向量化）
+    daily["behavior"] = classify_eod_frame(daily)
     return daily, m, cleaned_actions
 
 
@@ -158,6 +165,60 @@ def classify_eod_row(row: pd.Series) -> str:
     return BEHAVIOR_NORMAL
 
 
+def classify_eod_frame(daily: pd.DataFrame) -> np.ndarray:
+    """
+    classify_eod_row 的向量化版本：对整张日度汇总表一次性分类，规则与逐行版本完全一致。
+    """
+    th = EOD_THRESHOLDS
+    flow = daily["total_flow_yi"].to_numpy(dtype=float)
+    z = daily["flow_zscore"].to_numpy(dtype=float)
+    buy_mgr = daily["buy_mgr_cnt"].to_numpy(dtype=float)
+    buy_etf = daily["buy_etf_cnt"].to_numpy(dtype=float)
+    sell_mgr = daily["sell_mgr_cnt"].to_numpy(dtype=float)
+    sell_etf = daily["sell_etf_cnt"].to_numpy(dtype=float)
+    hs1 = daily["hs300_ret1"].to_numpy(dtype=float)
+    hs20 = daily["hs300_ret20"].to_numpy(dtype=float)
+    hs_ret1 = np.where(np.isnan(hs1), 0.0, hs1)
+    hs_ret20 = np.where(np.isnan(hs20), 0.0, hs20)
+    max_buy = daily["max_buy_yi"].to_numpy(dtype=float)
+    max_sell = daily["max_sell_yi"].to_numpy(dtype=float)
+
+    is_major_buy = (
+        ((flow >= th["buy_min_flow_yi"]) & (z >= th["buy_min_zscore"]))
+        | ((flow >= th["buy_super_flow_yi"]) & (z >= th["buy_super_zscore"]))
+    ) & ((buy_mgr >= th["min_sync_managers"]) | (buy_etf >= th["min_sync_etfs"]))
+
+    is_major_sell = (
+        ((flow <= th["sell_max_flow_yi"]) & (z <= th["sell_max_zscore"]))
+        | ((flow <= th["sell_super_flow_yi"]) & (z <= th["sell_super_zscore"]))
+    ) & ((sell_mgr >= th["min_sync_managers"]) | (sell_etf >= th["min_sync_etfs"])) & (
+        (hs_ret1 >= 0.0) | (hs_ret20 > 0.0)
+    )
+
+    has_divergence = (max_buy >= th["rotation_divergence_yi"]) & (max_sell <= -th["rotation_divergence_yi"])
+    is_rotation = (np.abs(flow) >= th["rotation_min_abs_yi"]) | has_divergence
+
+    # 优先级与逐行判断一致：大额买入 > 大额减持 > 轮动 > 平静
+    return np.select(
+        [is_major_buy & (hs_ret1 < 0.0), is_major_buy, is_major_sell, is_rotation],
+        [BEHAVIOR_DEFENSE, BEHAVIOR_OFFENSE, BEHAVIOR_REDUCE, BEHAVIOR_ROTATION],
+        default=BEHAVIOR_NORMAL,
+    )
+
+
+def _max_run(flags: np.ndarray) -> Tuple[int, int]:
+    """返回布尔序列中最长连续 True 段的 (长度, 结束下标)；并列时取最早出现的一段。"""
+    best_len, best_end, cur = 0, -1, 0
+    for i, f in enumerate(flags.tolist()):
+        if f:
+            cur += 1
+            if cur > best_len:
+                best_len, best_end = cur, i
+        else:
+            cur = 0
+    return best_len, best_end
+
+
 def classify_intraday(
     minute_map: Dict[str, pd.DataFrame],
     spot_map: Dict[str, dict],
@@ -197,21 +258,17 @@ def classify_intraday(
         cum_amt_yuan = float(df["cum_amount"].iloc[-1])
         total_intraday_amt_yi += cum_amt_yuan / 1e8
 
-        # 计算连续极值放量簇
-        pos_amts = df["min_amount"][df["min_amount"] > 0]
-        med_min_amt = float(pos_amts.median()) if not pos_amts.empty else 0.0
+        # 计算连续极值放量簇（numpy 布尔序列上的最长连续段）
+        min_amt_arr = df["min_amount"].to_numpy(dtype=float)
+        pos_amts = min_amt_arr[min_amt_arr > 0]
+        med_min_amt = float(np.median(pos_amts)) if pos_amts.size else 0.0
         max_cluster = 0
-        cur_cluster = 0
         cluster_end_time = ""
         if med_min_amt > 0:
-            for _, r in df.iterrows():
-                if r["min_amount"] >= th["minute_spike_ratio"] * med_min_amt:
-                    cur_cluster += 1
-                    if cur_cluster > max_cluster:
-                        max_cluster = cur_cluster
-                        cluster_end_time = str(r["time"])
-                else:
-                    cur_cluster = 0
+            flags = min_amt_arr >= th["minute_spike_ratio"] * med_min_amt
+            max_cluster, end_idx = _max_run(flags)
+            if end_idx >= 0:
+                cluster_end_time = str(df["time"].iloc[end_idx])
 
         # 相对近 20 日日均成交额同进度量比
         avg20_yuan = hist_avg_amount_map.get(code, 0.0)

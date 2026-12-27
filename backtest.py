@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -21,6 +21,7 @@ from classifier import (
     BEHAVIOR_ROTATION,
     build_daily_panel,
 )
+from io_utils import atomic_write_csv, atomic_write_json, atomic_write_text
 from config import BACKTEST_END, BACKTEST_START, CORE_ETFS, EOD_THRESHOLDS, OUTPUT_DIR
 from data_fetcher import fetch_etf_price_history, fetch_etf_shares_history, fetch_index_history
 
@@ -43,118 +44,132 @@ def dedupe_events(dates: List[str], trading_calendar: List[str], cooldown: int =
     return selected
 
 
+INDEX_COLS = {
+    "sh000001": "上证指数",
+    "sz399006": "创业板指",
+    "sh000688": "科创50",
+    "sh000985": "中证全指(万得全A代理)",
+}
+
+
+def _window_mean(csum: np.ndarray, counts: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """由前缀和计算区间 [lo, hi) 的均值（与 pandas Series.mean 一致：跳过 NaN）。"""
+    total = csum[hi] - csum[lo]
+    cnt = counts[hi] - counts[lo]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(cnt > 0, total / np.where(cnt > 0, cnt, 1), np.nan)
+
+
+def _prefix(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    valid = ~np.isnan(arr)
+    csum = np.concatenate([[0.0], np.cumsum(np.where(valid, arr, 0.0))])
+    counts = np.concatenate([[0], np.cumsum(valid.astype(np.int64))])
+    return csum, counts
+
+
+def _summarize(arr: np.ndarray, rate_key: str) -> dict:
+    if arr.size:
+        return {
+            "mean_pct": round(float(np.mean(arr)), 2),
+            "median_pct": round(float(np.median(arr)), 2),
+            rate_key: round(float(np.mean(arr > 0) * 100.0), 1),
+        }
+    return {"mean_pct": None, "median_pct": None, rate_key: None}
+
+
 def compute_forward_metrics(
     event_dates: List[str],
     idx_close: pd.DataFrame,
     idx_vol: pd.DataFrame,
     core_amt: pd.Series,
 ) -> dict:
-    """计算给定事件日期集合在 T+1/3/5/10/20 的指数表现与结构指标统计。"""
-    cal = idx_close.index.tolist()
-    pos_map = {d: i for i, d in enumerate(cal)}
+    """
+    计算给定事件日期集合在 T+1/3/5/10/20 的指数表现与结构指标统计。
+    向量化实现：预先把指数收盘价/成交量转为 numpy 矩阵，用整数位置索引一次性取出
+    所有事件的前瞻收益与前后窗口均值，替代逐事件、逐列的 iloc 循环。
+    """
+    cal = idx_close.index
     n_cal = len(cal)
+    pos_arr = cal.get_indexer(pd.Index(list(event_dates)))
+    pos_arr = pos_arr[pos_arr >= 0].astype(np.int64)
 
-    index_cols = {
-        "sh000001": "上证指数",
-        "sz399006": "创业板指",
-        "sh000688": "科创50",
-        "sh000985": "中证全指(万得全A代理)",
-    }
+    close = {c: idx_close[c].to_numpy(dtype=float) for c in idx_close.columns}
 
     horizon_stats = {}
     for h in HORIZONS:
         h_key = f"T+{h}"
         horizon_stats[h_key] = {}
-        for col, label in index_cols.items():
-            rets = []
-            for d in event_dates:
-                p = pos_map.get(d)
-                if p is None or p + h >= n_cal:
-                    continue
-                c0 = idx_close.iloc[p][col]
-                ch = idx_close.iloc[p + h][col]
-                if pd.notna(c0) and pd.notna(ch) and c0 > 0:
-                    rets.append((ch / c0 - 1.0) * 100.0)
-            if rets:
-                arr = np.array(rets, dtype=float)
-                horizon_stats[h_key][col] = {
+        ok = pos_arr + h < n_cal
+        p = pos_arr[ok]
+        for col, label in INDEX_COLS.items():
+            c = close[col]
+            c0 = c[p]
+            ch = c[p + h]
+            mask = ~np.isnan(c0) & ~np.isnan(ch) & (c0 > 0)
+            rets = (ch[mask] / c0[mask] - 1.0) * 100.0
+            if rets.size:
+                st = {
                     "name": label,
-                    "n": int(len(arr)),
-                    "mean_pct": round(float(np.mean(arr)), 2),
-                    "median_pct": round(float(np.median(arr)), 2),
-                    "win_rate_pct": round(float(np.mean(arr > 0) * 100.0), 1),
+                    "n": int(rets.size),
+                    "mean_pct": round(float(np.mean(rets)), 2),
+                    "median_pct": round(float(np.median(rets)), 2),
+                    "win_rate_pct": round(float(np.mean(rets > 0) * 100.0), 1),
                 }
             else:
-                horizon_stats[h_key][col] = {"name": label, "n": 0, "mean_pct": None, "median_pct": None, "win_rate_pct": None}
+                st = {"name": label, "n": 0, "mean_pct": None, "median_pct": None, "win_rate_pct": None}
+            horizon_stats[h_key][col] = st
 
-    # 结构指标统计：
+    # 结构指标统计（口径与原实现一致）：
     # 1) 核心ETF池成交额变化率（后5日/后10日均额 vs 前5日均额）
     # 2) 上证指数成交量变化率（后5日/后10日均量 vs 前5日均量，作为大盘量能代理）
-    # 3) 大小盘风格分化：中证1000 - 沪深300（T+5, T+10, T+20）-> 小微盘/量化超额环境代理
+    # 3) 大小盘风格分化：中证1000 - 沪深300（T+5, T+10, T+20）
     # 4) 成长 vs 价值：创业板指 - 上证指数、科创50 - 上证指数（T+5, T+10, T+20）
-    struct = {
-        "core_etf_amt_chg_5d_pct": [],
-        "core_etf_amt_chg_10d_pct": [],
-        "sh_vol_chg_5d_pct": [],
-        "sh_vol_chg_10d_pct": [],
-        "csi1000_minus_hs300_5d_pct": [],
-        "csi1000_minus_hs300_10d_pct": [],
-        "csi1000_minus_hs300_20d_pct": [],
-        "cyb_minus_sh_5d_pct": [],
-        "cyb_minus_sh_10d_pct": [],
-        "cyb_minus_sh_20d_pct": [],
-        "star50_minus_sh_5d_pct": [],
-        "star50_minus_sh_20d_pct": [],
-    }
+    amt_cs, amt_cn = _prefix(core_amt.to_numpy(dtype=float))
+    vol_cs, vol_cn = _prefix(idx_vol["sh000001"].to_numpy(dtype=float))
 
-    for d in event_dates:
-        p = pos_map.get(d)
-        if p is None or p < 5:
-            continue
-        pre5_amt = core_amt.iloc[p - 5 : p].mean()
-        pre5_vol = idx_vol["sh000001"].iloc[p - 5 : p].mean()
+    p_all = pos_arr[pos_arr >= 5]
+    struct: Dict[str, np.ndarray] = {}
 
-        if p + 5 < n_cal and pre5_amt > 0:
-            post5_amt = core_amt.iloc[p + 1 : p + 6].mean()
-            struct["core_etf_amt_chg_5d_pct"].append((post5_amt / pre5_amt - 1.0) * 100.0)
-        if p + 10 < n_cal and pre5_amt > 0:
-            post10_amt = core_amt.iloc[p + 1 : p + 11].mean()
-            struct["core_etf_amt_chg_10d_pct"].append((post10_amt / pre5_amt - 1.0) * 100.0)
+    pre5_amt = _window_mean(amt_cs, amt_cn, p_all - 5, p_all)
+    pre5_vol = _window_mean(vol_cs, vol_cn, p_all - 5, p_all)
+    for h, cs, cn, pre, key in [
+        (5, amt_cs, amt_cn, pre5_amt, "core_etf_amt_chg_5d_pct"),
+        (10, amt_cs, amt_cn, pre5_amt, "core_etf_amt_chg_10d_pct"),
+        (5, vol_cs, vol_cn, pre5_vol, "sh_vol_chg_5d_pct"),
+        (10, vol_cs, vol_cn, pre5_vol, "sh_vol_chg_10d_pct"),
+    ]:
+        sel = (p_all + h < n_cal) & (pre > 0)
+        pp = p_all[sel]
+        post = _window_mean(cs, cn, pp + 1, pp + 1 + h)
+        struct[key] = (post / pre[sel] - 1.0) * 100.0
 
-        if p + 5 < n_cal and pre5_vol > 0:
-            post5_vol = idx_vol["sh000001"].iloc[p + 1 : p + 6].mean()
-            struct["sh_vol_chg_5d_pct"].append((post5_vol / pre5_vol - 1.0) * 100.0)
-        if p + 10 < n_cal and pre5_vol > 0:
-            post10_vol = idx_vol["sh000001"].iloc[p + 1 : p + 11].mean()
-            struct["sh_vol_chg_10d_pct"].append((post10_vol / pre5_vol - 1.0) * 100.0)
+    def fwd(sym: str, p: np.ndarray, h: int) -> np.ndarray:
+        c = close[sym]
+        return (c[p + h] / c[p] - 1.0) * 100.0
 
-        for h in [5, 10, 20]:
-            if p + h >= n_cal:
-                continue
-            r_1000 = (idx_close.iloc[p + h]["sh000852"] / idx_close.iloc[p]["sh000852"] - 1.0) * 100.0
-            r_300 = (idx_close.iloc[p + h]["sh000300"] / idx_close.iloc[p]["sh000300"] - 1.0) * 100.0
-            r_cyb = (idx_close.iloc[p + h]["sz399006"] / idx_close.iloc[p]["sz399006"] - 1.0) * 100.0
-            r_sh = (idx_close.iloc[p + h]["sh000001"] / idx_close.iloc[p]["sh000001"] - 1.0) * 100.0
-            r_star = (idx_close.iloc[p + h]["sh000688"] / idx_close.iloc[p]["sh000688"] - 1.0) * 100.0
-            if pd.notna(r_1000) and pd.notna(r_300):
-                struct[f"csi1000_minus_hs300_{h}d_pct"].append(r_1000 - r_300)
-            if pd.notna(r_cyb) and pd.notna(r_sh):
-                struct[f"cyb_minus_sh_{h}d_pct"].append(r_cyb - r_sh)
-            if h in (5, 20) and pd.notna(r_star) and pd.notna(r_sh):
-                struct[f"star50_minus_sh_{h}d_pct"].append(r_star - r_sh)
+    for h in [5, 10, 20]:
+        pp = p_all[p_all + h < n_cal]
+        r_1000 = fwd("sh000852", pp, h)
+        r_300 = fwd("sh000300", pp, h)
+        r_cyb = fwd("sz399006", pp, h)
+        r_sh = fwd("sh000001", pp, h)
+        m1 = ~np.isnan(r_1000) & ~np.isnan(r_300)
+        struct[f"csi1000_minus_hs300_{h}d_pct"] = (r_1000 - r_300)[m1]
+        m2 = ~np.isnan(r_cyb) & ~np.isnan(r_sh)
+        struct[f"cyb_minus_sh_{h}d_pct"] = (r_cyb - r_sh)[m2]
+        if h in (5, 20):
+            r_star = fwd("sh000688", pp, h)
+            m3 = ~np.isnan(r_star) & ~np.isnan(r_sh)
+            struct[f"star50_minus_sh_{h}d_pct"] = (r_star - r_sh)[m3]
 
-    struct_summary = {}
-    for k, vals in struct.items():
-        if vals:
-            arr = np.array(vals, dtype=float)
-            struct_summary[k] = {
-                "mean_pct": round(float(np.mean(arr)), 2),
-                "median_pct": round(float(np.median(arr)), 2),
-                "positive_rate_pct": round(float(np.mean(arr > 0) * 100.0), 1),
-            }
-        else:
-            struct_summary[k] = {"mean_pct": None, "median_pct": None, "positive_rate_pct": None}
-
+    order = [
+        "core_etf_amt_chg_5d_pct", "core_etf_amt_chg_10d_pct",
+        "sh_vol_chg_5d_pct", "sh_vol_chg_10d_pct",
+        "csi1000_minus_hs300_5d_pct", "csi1000_minus_hs300_10d_pct", "csi1000_minus_hs300_20d_pct",
+        "cyb_minus_sh_5d_pct", "cyb_minus_sh_10d_pct", "cyb_minus_sh_20d_pct",
+        "star50_minus_sh_5d_pct", "star50_minus_sh_20d_pct",
+    ]
+    struct_summary = {k: _summarize(np.asarray(struct[k], dtype=float), "positive_rate_pct") for k in order}
     return {"horizons": horizon_stats, "structure": struct_summary}
 
 
@@ -228,10 +243,9 @@ def run_backtest() -> dict:
 
     # 保存 JSON 与事件明细 CSV
     json_path = OUTPUT_DIR / "backtest_summary.json"
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, ensure_ascii=False, indent=2)
+    atomic_write_json(json_path, summary)
 
-    daily.to_csv(OUTPUT_DIR / "backtest_events.csv", index=False)
+    atomic_write_csv(OUTPUT_DIR / "backtest_events.csv", daily)
 
     # 生成中文 Markdown 统计报表
     md_lines = [
@@ -294,7 +308,7 @@ def run_backtest() -> dict:
         )
 
     md_path = OUTPUT_DIR / "backtest_report.md"
-    md_path.write_text("\n".join(md_lines), encoding="utf-8")
+    atomic_write_text(md_path, "\n".join(md_lines))
     print(f"[backtest] 完成！已输出 {json_path} 与 {md_path}")
     return summary
 

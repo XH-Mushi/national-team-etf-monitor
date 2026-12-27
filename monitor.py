@@ -4,6 +4,10 @@
   - --mode intraday : 盘中分钟级成交量异动扫描（T+0 预警）
   - --mode eod      : 盘后/次晨交易所 ETF 份额确认（T+1 实证）
   - --dry-run       : 干跑验证模式（打印推送内容，不发外部请求）
+  - --refresh       : 盘后模式智能刷新缓存（已是最新则短路，否则增量补齐）
+  - --full-refresh  : 盘后模式忽略缓存，用原始数据源整体重建指数与 ETF 行情缓存
+  - --timing        : 结束时输出各阶段耗时汇总
+  - --verbose       : 输出调试日志（含阶段耗时）
   - --force-notify  : 即使为常规平静日也强制生成/预览推送
 并将最新状态写入 output/latest_state.json 与 output/signals_history.json，供后续网页看板直接读取。
 """
@@ -12,7 +16,11 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-from typing import Dict
+import logging
+import sys
+import time
+from contextlib import contextmanager
+from typing import Dict, Iterator, List, Tuple
 
 import pandas as pd
 
@@ -28,9 +36,34 @@ from data_fetcher import (
     fetch_etf_price_history,
     fetch_etf_shares_history,
     fetch_index_history,
-    fetch_intraday_minute_qq,
+    fetch_intraday_minutes,
     fetch_spot_quotes_qq,
 )
+from io_utils import atomic_write_json
+
+logger = logging.getLogger("ntm.monitor")
+_STAGE_TIMES: List[Tuple[str, float]] = []
+
+
+@contextmanager
+def stage(name: str) -> Iterator[None]:
+    """记录一个阶段的耗时，供 --timing / --verbose 汇总输出。"""
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - t0
+        _STAGE_TIMES.append((name, elapsed))
+        logger.debug("[timing] %s: %.3fs", name, elapsed)
+
+
+def print_timing_summary(total: float) -> None:
+    lines = ["---------- [阶段耗时汇总] ----------"]
+    for name, sec in _STAGE_TIMES:
+        lines.append(f"  {name:<28s} {sec:8.3f}s")
+    lines.append(f"  {'总计':<28s} {total:8.3f}s")
+    lines.append("------------------------------------")
+    print("\n".join(lines), file=sys.stderr)
 from notifier import send_notifications
 
 ALERT_BEHAVIORS = {BEHAVIOR_DEFENSE, BEHAVIOR_OFFENSE, BEHAVIOR_REDUCE}
@@ -53,7 +86,7 @@ def save_dashboard_state(signal: dict) -> None:
     signal_with_ts["updated_at"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     state[mode] = signal_with_ts
     state["last_updated"] = signal_with_ts["updated_at"]
-    latest_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(latest_path, state)
 
     history = []
     if history_path.exists():
@@ -70,18 +103,27 @@ def save_dashboard_state(signal: dict) -> None:
         "summary": signal.get("summary", ""),
     })
     history = history[-500:]
-    history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(history_path, history)
 
 
-def run_eod(dry_run: bool = False, force_notify: bool = False, refresh: bool = False) -> dict:
+def run_eod(
+    dry_run: bool = False,
+    force_notify: bool = False,
+    refresh: bool = False,
+    full_refresh: bool = False,
+) -> dict:
     """执行盘后/次晨 T+1 ETF 份额确认分析。"""
-    indices = fetch_index_history(force_refresh=refresh)
-    prices = fetch_etf_price_history(force_refresh=refresh)
+    with stage("加载/刷新指数日线"):
+        indices = fetch_index_history(force_refresh=refresh or full_refresh, full_refresh=full_refresh)
+    with stage("加载/刷新ETF日线"):
+        prices = fetch_etf_price_history(force_refresh=refresh or full_refresh, full_refresh=full_refresh)
     hs300 = indices["sh000300"]
     trading_dates = hs300[hs300["date"] >= "2020-01-02"]["date"].tolist()
-    shares = fetch_etf_shares_history(trading_dates, force_refresh=False)
+    with stage("加载/增量更新ETF份额"):
+        shares = fetch_etf_shares_history(trading_dates, force_refresh=False)
 
-    daily, etf_detail, _ = build_daily_panel(shares, prices, hs300)
+    with stage("构建面板与行为分类"):
+        daily, etf_detail, _ = build_daily_panel(shares, prices, hs300)
     latest = daily.iloc[-1]
     latest_date = str(latest["date"])
 
@@ -122,11 +164,12 @@ def run_eod(dry_run: bool = False, force_notify: bool = False, refresh: bool = F
         "etf_details": details,
     }
 
-    save_dashboard_state(signal)
-    if triggered or force_notify or dry_run:
-        send_notifications(signal, dry_run=dry_run)
-    else:
-        print(f"[eod] {summary}（未触发高优先级告警）")
+    with stage("写入看板状态与推送"):
+        save_dashboard_state(signal)
+        if triggered or force_notify or dry_run:
+            send_notifications(signal, dry_run=dry_run)
+        else:
+            print(f"[eod] {summary}（未触发高优先级告警）")
     return signal
 
 
@@ -134,23 +177,26 @@ def run_intraday(dry_run: bool = False, force_notify: bool = False) -> dict:
     """执行盘中 T+0 分钟级成交量异动扫描（非交易时间自动兼容最近交易日分时）。"""
     prices_file = DATA_DIR / "etf_prices_daily.csv"
     hist_avg_map: Dict[str, float] = {}
-    if prices_file.exists():
-        p = pd.read_csv(prices_file, dtype={"code": str})
-        for code, g in p.sort_values("date").groupby("code"):
-            hist_avg_map[str(code).zfill(6)] = float(g["amount"].tail(20).mean())
+    with stage("读取近20日均成交额"):
+        if prices_file.exists():
+            p = pd.read_csv(prices_file, dtype={"code": str}, usecols=["date", "code", "amount"])
+            p["code"] = p["code"].astype(str).str.zfill(6)
+            tail = p.sort_values("date").groupby("code", sort=False).tail(20)
+            hist_avg_map = {str(k): float(v) for k, v in tail.groupby("code")["amount"].mean().items()}
 
     sina_syms = [item["sina"] for item in CORE_ETFS] + ["sh000300"]
-    spot_map = fetch_spot_quotes_qq(sina_syms)
+    with stage("批量获取实时快照"):
+        spot_map = fetch_spot_quotes_qq(sina_syms)
 
-    minute_map: Dict[str, pd.DataFrame] = {}
-    for item in CORE_ETFS:
-        try:
-            minute_map[item["code"]] = fetch_intraday_minute_qq(item["sina"])
-        except Exception as e:
-            print(f"[intraday_warn] {item['code']} 分时拉取失败: {e}")
+    with stage("并行获取10只ETF分时"):
+        by_sym = fetch_intraday_minutes([item["sina"] for item in CORE_ETFS])
+    minute_map: Dict[str, pd.DataFrame] = {
+        item["code"]: by_sym[item["sina"]] for item in CORE_ETFS if item["sina"] in by_sym
+    }
 
-    signal = classify_intraday(minute_map, spot_map, hist_avg_map)
-    save_dashboard_state(signal)
+    with stage("盘中分类与写入状态"):
+        signal = classify_intraday(minute_map, spot_map, hist_avg_map)
+        save_dashboard_state(signal)
 
     if signal["triggered"] or force_notify or dry_run:
         send_notifications(signal, dry_run=dry_run)
@@ -164,13 +210,29 @@ def main() -> None:
     parser.add_argument("--mode", choices=["eod", "intraday"], required=True, help="eod=盘后份额确认, intraday=盘中分钟级预警")
     parser.add_argument("--dry-run", action="store_true", help="仅本地预览推送内容，不发外部请求")
     parser.add_argument("--force-notify", action="store_true", help="无论是否触发告警均强制推送")
-    parser.add_argument("--refresh", action="store_true", help="盘后模式下强制刷新指数与ETF行情缓存")
+    parser.add_argument("--refresh", action="store_true", help="盘后模式下智能刷新指数与ETF行情缓存（已是最新则跳过下载，否则增量补齐）")
+    parser.add_argument("--full-refresh", action="store_true", help="盘后模式下忽略缓存，用原始数据源整体重建指数与ETF行情缓存")
+    parser.add_argument("--timing", action="store_true", help="结束时在 stderr 输出各阶段耗时汇总")
+    parser.add_argument("--verbose", action="store_true", help="输出调试日志")
     args = parser.parse_args()
 
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+    t0 = time.perf_counter()
     if args.mode == "eod":
-        run_eod(dry_run=args.dry_run, force_notify=args.force_notify, refresh=args.refresh)
+        run_eod(
+            dry_run=args.dry_run,
+            force_notify=args.force_notify,
+            refresh=args.refresh,
+            full_refresh=args.full_refresh,
+        )
     else:
         run_intraday(dry_run=args.dry_run, force_notify=args.force_notify)
+    if args.timing or args.verbose:
+        print_timing_summary(time.perf_counter() - t0)
 
 
 if __name__ == "__main__":

@@ -1443,7 +1443,7 @@
         {
           "date": "2026-05-25",
           "total_flow_yi": -350.33,
-          "zscore": -3.39,
+          "zscore": -3.38,
           "hs300_ret1_pct": 1.58,
           "buy_mgr_cnt": 0,
           "sell_mgr_cnt": 5
@@ -1477,7 +1477,7 @@
     "常态化调仓/结构轮动型": {
       "total_trigger_days": 954,
       "independent_events": 245,
-      "avg_flow_yi": -1.56,
+      "avg_flow_yi": -1.55,
       "median_flow_yi": -3.84,
       "independent_stats": {
         "horizons": {
@@ -1634,12 +1634,12 @@
         },
         "structure": {
           "core_etf_amt_chg_5d_pct": {
-            "mean_pct": 6.59,
+            "mean_pct": 6.64,
             "median_pct": 0.84,
             "positive_rate_pct": 51.6
           },
           "core_etf_amt_chg_10d_pct": {
-            "mean_pct": 7.55,
+            "mean_pct": 7.59,
             "median_pct": 0.06,
             "positive_rate_pct": 50.2
           },
@@ -1850,14 +1850,14 @@
         },
         "structure": {
           "core_etf_amt_chg_5d_pct": {
-            "mean_pct": 3.81,
-            "median_pct": -1.8,
-            "positive_rate_pct": 46.8
+            "mean_pct": 3.83,
+            "median_pct": -1.82,
+            "positive_rate_pct": 46.7
           },
           "core_etf_amt_chg_10d_pct": {
-            "mean_pct": 6.24,
-            "median_pct": -1.3,
-            "positive_rate_pct": 47.9
+            "mean_pct": 6.25,
+            "median_pct": -1.17,
+            "positive_rate_pct": 48.0
           },
           "sh_vol_chg_5d_pct": {
             "mean_pct": 1.53,

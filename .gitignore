@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 data/
 output/cron.log
 output/email_intraday_sent.txt
