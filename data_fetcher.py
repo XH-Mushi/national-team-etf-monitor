@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import logging
 import threading
 import time
@@ -197,12 +198,58 @@ def _fetch_sina_etf_full(sym: str) -> pd.DataFrame:
         return ak.fund_etf_hist_sina(symbol=sym)
 
 
+def _fetch_tx_index_range_direct(sym: str, start_date: str) -> pd.DataFrame:
+    """
+    直接请求腾讯日 K 接口，复刻 akshare.index_zh_daily_tx(symbol, start_date=...) 在给定起始日期时的解析口径
+    （字段顺序、成交量×100、换手率/100、成交额×10000、去重与日期过滤），避免为一次增量请求导入 akshare（约 0.45 秒）。
+    """
+    dt_start = dt.datetime.strptime(start_date, "%Y%m%d")
+    dt_end = dt.datetime.combine(dt.date.today(), dt.datetime.min.time())
+    url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+    temp_df = pd.DataFrame()
+    for year in range(dt_start.year, dt_end.year + 1):
+        params = {
+            "_var": "kline_dayqfq",
+            "param": f"{sym},day,{year}-01-01,{year + 1}-12-31,640,qfq",
+            "r": "0.8205512681390605",
+        }
+        text = _get(url, params=params).text
+        payload = json.loads(text[text.find("={") + 1:])["data"][sym]
+        try:
+            inner = pd.DataFrame(payload["day"])
+        except Exception:
+            inner = pd.DataFrame(payload["qfqday"])
+        temp_df = pd.concat([temp_df, inner], ignore_index=True)
+    if temp_df.empty:
+        raise RuntimeError("腾讯日 K 返回空")
+    if temp_df.shape[1] <= 8:
+        raise RuntimeError(f"腾讯日 K 只有 {temp_df.shape[1]} 个字段")
+    temp_df = temp_df.iloc[:, [0, 1, 2, 3, 4, 5, 7, 8]]
+    temp_df.columns = ["date", "open", "close", "high", "low", "volume", "turnover", "amount"]
+    temp_df["date"] = pd.to_datetime(temp_df["date"], errors="coerce").dt.date
+    for c in ["open", "close", "high", "low", "volume", "turnover", "amount"]:
+        temp_df[c] = pd.to_numeric(temp_df[c], errors="coerce")
+    temp_df["volume"] = temp_df["volume"] * (1 if sym.startswith(("sh688", "sh689")) else 100)
+    temp_df["turnover"] = temp_df["turnover"] / 100
+    temp_df["amount"] = temp_df["amount"] * 10000
+    temp_df = temp_df.drop_duplicates(ignore_index=True)
+    temp_df = temp_df[temp_df["date"] >= dt_start.date()]
+    temp_df = temp_df[temp_df["date"] <= dt_end.date()]
+    return temp_df.reset_index(drop=True)
+
+
 def _fetch_tx_index_full(sym: str, start_date: str = "") -> pd.DataFrame:
-    """原始口径：akshare.index_zh_daily_tx（支持 start_date 以只取近期年份）。"""
+    """原始口径：akshare.index_zh_daily_tx（支持 start_date 以只取近期年份）。给定 start_date 时先走等价的直连解析，失败再回退 akshare。"""
+    if start_date:
+        try:
+            return _fetch_tx_index_range_direct(sym, start_date)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[index] %s 腾讯直连解析失败(%s)，回退 akshare", sym, e)
+        import akshare as ak
+
+        return ak.index_zh_daily_tx(symbol=sym, start_date=start_date)
     import akshare as ak
 
-    if start_date:
-        return ak.index_zh_daily_tx(symbol=sym, start_date=start_date)
     return ak.index_zh_daily_tx(symbol=sym)
 
 
@@ -286,8 +333,21 @@ def _cache_final_after_close(cache_file: Path, last_date: str, bar_ts: Optional[
     return True
 
 
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
 def _normalize_dates(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
+    col = df["date"]
+    # 本地缓存写出的日期已是 YYYY-MM-DD 字符串，此时无需再经 to_datetime 解析，结果相同
+    if (
+        len(col) > 0
+        and (col.dtype == object or isinstance(col.dtype, pd.StringDtype))
+        and all(isinstance(v, str) and _ISO_DATE_RE.fullmatch(v) for v in col.to_numpy())
+    ):
+        if col.dtype == object:
+            df["date"] = col.astype(str)
+        return df
     df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
     return df
 
@@ -388,12 +448,22 @@ def fetch_index_history(force_refresh: bool = False, full_refresh: bool = False)
             return result
 
     # 中证全指（腾讯源，逐年翻页很慢）：按缓存末日之前 10 天起增量获取，重叠日期以新数据为准
+    # 腾讯增量请求与随后的新浪指数报文下载互不依赖，放到后台线程同时进行；处理顺序与结果不变
+    tx_starts = {
+        s: (dt.date.fromisoformat(str(cached[s]["date"].iloc[-1])) - dt.timedelta(days=10)).strftime("%Y%m%d")
+        for s in incr_tx
+    }
+    tx_ex = ThreadPoolExecutor(max_workers=len(incr_tx)) if incr_tx else None
+    tx_futs = {s: tx_ex.submit(_fetch_tx_index_full, s, tx_starts[s]) for s in incr_tx} if tx_ex else {}
+    sina_todo = [s for s in todo if MARKET_INDICES[s]["source"] == "sina"]
+    sina_raw = dict(zip(sina_todo, _parallel_map(
+        lambda s: _get(_sina_index_url(s), params={"d": "2020_2_4"}, timeout=(4.0, 15.0)).text, sina_todo)))
+    if incr_tx:
+        _predecode_etf_prefetch_if_ready()
     for s in incr_tx:
         old = cached[s]
-        last = str(old["date"].iloc[-1])
-        start = (dt.date.fromisoformat(last) - dt.timedelta(days=10)).strftime("%Y%m%d")
         try:
-            new = _clean_index(_fetch_tx_index_full(s, start_date=start))
+            new = _clean_index(tx_futs[s].result())
             new = new[[c for c in old.columns if c in new.columns]]
             if new.empty:
                 merged = old
@@ -407,10 +477,12 @@ def fetch_index_history(force_refresh: bool = False, full_refresh: bool = False)
         except Exception as e:
             logger.warning("[index] %s 增量获取失败(%s)，回退全量", s, e)
             todo.append(s)
+    if tx_ex is not None:
+        tx_ex.shutdown(wait=True)
 
     # 全量：新浪源并行下载报文、主线程串行解码；腾讯源逐个
     sina_todo = [s for s in todo if MARKET_INDICES[s]["source"] == "sina"]
-    raw = dict(zip(sina_todo, _parallel_map(
+    raw = sina_raw if not any(s not in sina_raw for s in sina_todo) else dict(zip(sina_todo, _parallel_map(
         lambda s: _get(_sina_index_url(s), params={"d": "2020_2_4"}, timeout=(4.0, 15.0)).text, sina_todo)))
     for s in todo:
         old = cached[s]
@@ -499,12 +571,45 @@ def shutdown_etf_price_prefetch() -> None:
     ex.shutdown(wait=True, cancel_futures=True)
 
 
+_etf_predecoded: Optional[pd.DataFrame] = None
+_etf_predecoded_msgs: List[str] = []
+
+
+def _predecode_etf_prefetch_if_ready() -> None:
+    """
+    若后台预取的 ETF 日线报文已全部返回，就在主线程等待腾讯指数请求期间提前解码，
+    把原本串行的解码时间隐藏在网络等待里。只在指数确实需要下载时调用；解码顺序与逐只解码相同，结果不变。
+    """
+    global _etf_predecoded
+    if _etf_prefetch is None or _etf_predecoded is not None:
+        return
+    if not all(f.done() for f in _etf_prefetch[1].values()):
+        return
+    try:
+        _etf_predecoded = _decode_etf_raw(_take_etf_prefetch(), emit=False)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("提前解码 ETF 日线失败，稍后按原流程下载: %s", e)
+        _etf_predecoded = None
+
+
 def _download_etf_full_all() -> pd.DataFrame:
+    global _etf_predecoded
+    if _etf_predecoded is not None:
+        out, _etf_predecoded = _etf_predecoded, None
+        for msg in _etf_predecoded_msgs:
+            print(msg)
+        _etf_predecoded_msgs.clear()
+        return out
     syms = [it["sina"] for it in CORE_ETFS]
     raw = _take_etf_prefetch()
     if raw is None:
         raw = dict(zip(syms, _parallel_map(lambda sym: _get(_sina_etf_url(sym), timeout=(4.0, 15.0)).text, syms)))
+    return _decode_etf_raw(raw)
+
+
+def _decode_etf_raw(raw: Dict[str, object], emit: bool = True) -> pd.DataFrame:
     frames = []
+    msgs: List[str] = []
     for item in CORE_ETFS:
         code, sym = item["code"], item["sina"]
         df = None
@@ -519,7 +624,12 @@ def _download_etf_full_all() -> pd.DataFrame:
         df = df[df["date"] >= HISTORY_START].sort_values("date").drop_duplicates("date")
         df["code"] = code
         frames.append(df[PRICE_COLS])
-        print(f"[etf_price] {code} ({item['name']}): {len(df)} rows, {df['date'].iloc[0]} ~ {df['date'].iloc[-1]}")
+        msgs.append(f"[etf_price] {code} ({item['name']}): {len(df)} rows, {df['date'].iloc[0]} ~ {df['date'].iloc[-1]}")
+    if emit:
+        for msg in msgs:
+            print(msg)
+    else:
+        _etf_predecoded_msgs[:] = msgs
     return pd.concat(frames, ignore_index=True)
 
 
