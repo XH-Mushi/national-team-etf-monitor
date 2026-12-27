@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+output/cron.log
+output/email_intraday_sent.txt
+.env
+.DS_Store

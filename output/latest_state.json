@@ -1,0 +1,222 @@
+{
+  "eod": {
+    "mode": "eod",
+    "trade_date": "2026-12-25",
+    "behavior": "常态化调仓/结构轮动型",
+    "triggered": false,
+    "summary": "2026-12-25 盘后确认：【常态化调仓/结构轮动型】，核心10只宽基ETF合计净申赎 +109.91 亿元（Z=-0.09），沪深300 -0.68%",
+    "total_flow_yi": 109.91,
+    "flow_zscore": -0.09,
+    "hs300_pct_chg": -0.68,
+    "buy_mgr_cnt": 3,
+    "buy_etf_cnt": 3,
+    "sell_mgr_cnt": 1,
+    "sell_etf_cnt": 2,
+    "etf_details": [
+      {
+        "code": "510330",
+        "name": "沪深300ETF华夏",
+        "manager": "华夏",
+        "flow_yi": 75.88,
+        "amount_yi": 83.54
+      },
+      {
+        "code": "159915",
+        "name": "创业板ETF易方达",
+        "manager": "易方达",
+        "flow_yi": 32.41,
+        "amount_yi": 91.45
+      },
+      {
+        "code": "510300",
+        "name": "沪深300ETF华泰柏瑞",
+        "manager": "华泰柏瑞",
+        "flow_yi": 13.68,
+        "amount_yi": 37.44
+      },
+      {
+        "code": "510500",
+        "name": "中证500ETF南方",
+        "manager": "南方",
+        "flow_yi": -4.28,
+        "amount_yi": 19.88
+      },
+      {
+        "code": "512100",
+        "name": "中证1000ETF南方",
+        "manager": "南方",
+        "flow_yi": -3.0,
+        "amount_yi": 24.41
+      },
+      {
+        "code": "510050",
+        "name": "上证50ETF华夏",
+        "manager": "华夏",
+        "flow_yi": -1.6,
+        "amount_yi": 14.48
+      },
+      {
+        "code": "159919",
+        "name": "沪深300ETF嘉实",
+        "manager": "嘉实",
+        "flow_yi": -1.42,
+        "amount_yi": 9.91
+      },
+      {
+        "code": "159845",
+        "name": "中证1000ETF华夏",
+        "manager": "华夏",
+        "flow_yi": -1.34,
+        "amount_yi": 16.09
+      },
+      {
+        "code": "588000",
+        "name": "科创50ETF华夏",
+        "manager": "华夏",
+        "flow_yi": -0.47,
+        "amount_yi": 81.61
+      },
+      {
+        "code": "510310",
+        "name": "沪深300ETF易方达",
+        "manager": "易方达",
+        "flow_yi": 0.07,
+        "amount_yi": 10.94
+      }
+    ],
+    "updated_at": "2026-12-27 00:02:48"
+  },
+  "last_updated": "2026-12-27 00:03:00",
+  "intraday": {
+    "mode": "intraday",
+    "trade_date": "20261225",
+    "latest_minute": "1530",
+    "behavior": "防守托底型",
+    "alert_level": "HIGH",
+    "triggered": true,
+    "summary": "盘中预警：疑似【防守托底型】（5家管理人/10只核心ETF同步极值放量，沪深300 -0.68%）",
+    "hs300_pct_chg": -0.68,
+    "total_intraday_amount_yi": 390.01,
+    "sync_managers": [
+      "华夏",
+      "华泰柏瑞",
+      "南方",
+      "嘉实",
+      "易方达"
+    ],
+    "sync_etf_count": 10,
+    "etf_details": [
+      {
+        "code": "510330",
+        "name": "沪深300ETF华夏",
+        "manager": "华夏",
+        "pct_chg": -0.55,
+        "cum_amount_yi": 83.56,
+        "vol_ratio_20d": 9.65,
+        "max_spike_cluster_mins": 46,
+        "cluster_time": "1452",
+        "triggered": true
+      },
+      {
+        "code": "159919",
+        "name": "沪深300ETF嘉实",
+        "manager": "嘉实",
+        "pct_chg": -0.45,
+        "cum_amount_yi": 9.91,
+        "vol_ratio_20d": 1.27,
+        "max_spike_cluster_mins": 5,
+        "cluster_time": "1433",
+        "triggered": true
+      },
+      {
+        "code": "588000",
+        "name": "科创50ETF华夏",
+        "manager": "华夏",
+        "pct_chg": -2.02,
+        "cum_amount_yi": 81.68,
+        "vol_ratio_20d": 0.83,
+        "max_spike_cluster_mins": 4,
+        "cluster_time": "1431",
+        "triggered": true
+      },
+      {
+        "code": "159915",
+        "name": "创业板ETF易方达",
+        "manager": "易方达",
+        "pct_chg": -2.17,
+        "cum_amount_yi": 91.55,
+        "vol_ratio_20d": 0.83,
+        "max_spike_cluster_mins": 3,
+        "cluster_time": "1317",
+        "triggered": true
+      },
+      {
+        "code": "159845",
+        "name": "中证1000ETF华夏",
+        "manager": "华夏",
+        "pct_chg": -2.01,
+        "cum_amount_yi": 16.09,
+        "vol_ratio_20d": 0.7,
+        "max_spike_cluster_mins": 4,
+        "cluster_time": "1025",
+        "triggered": true
+      },
+      {
+        "code": "510050",
+        "name": "上证50ETF华夏",
+        "manager": "华夏",
+        "pct_chg": -0.14,
+        "cum_amount_yi": 14.48,
+        "vol_ratio_20d": 0.68,
+        "max_spike_cluster_mins": 9,
+        "cluster_time": "0939",
+        "triggered": true
+      },
+      {
+        "code": "510300",
+        "name": "沪深300ETF华泰柏瑞",
+        "manager": "华泰柏瑞",
+        "pct_chg": -0.7,
+        "cum_amount_yi": 37.46,
+        "vol_ratio_20d": 0.53,
+        "max_spike_cluster_mins": 11,
+        "cluster_time": "0941",
+        "triggered": true
+      },
+      {
+        "code": "510500",
+        "name": "中证500ETF南方",
+        "manager": "南方",
+        "pct_chg": -1.27,
+        "cum_amount_yi": 19.88,
+        "vol_ratio_20d": 0.53,
+        "max_spike_cluster_mins": 5,
+        "cluster_time": "0943",
+        "triggered": true
+      },
+      {
+        "code": "510310",
+        "name": "沪深300ETF易方达",
+        "manager": "易方达",
+        "pct_chg": -0.49,
+        "cum_amount_yi": 10.95,
+        "vol_ratio_20d": 0.51,
+        "max_spike_cluster_mins": 4,
+        "cluster_time": "0941",
+        "triggered": true
+      },
+      {
+        "code": "512100",
+        "name": "中证1000ETF南方",
+        "manager": "南方",
+        "pct_chg": -2.06,
+        "cum_amount_yi": 24.45,
+        "vol_ratio_20d": 0.51,
+        "max_spike_cluster_mins": 4,
+        "cluster_time": "1457",
+        "triggered": true
+      }
+    ],
+    "updated_at": "2026-12-27 00:03:00"
+  }
+}
