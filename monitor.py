@@ -44,6 +44,7 @@ from data_fetcher import (
     close_sina_decoder,
 )
 from io_utils import atomic_write_json
+from precursor_scorer import compute_next_day_precursor, normalize_date, stratify_intraday_signal
 
 logger = logging.getLogger("ntm.monitor")
 _STAGE_TIMES: List[Tuple[str, float]] = []
@@ -110,6 +111,42 @@ def save_dashboard_state(signal: dict) -> None:
     atomic_write_json(history_path, history)
 
 
+def attach_next_day_precursor(signal: dict) -> dict:
+    """盘后信号附加 next_day_precursor（用截至 trade_date 收盘的盘后数据给下一交易日打分）。失败不影响原流程。"""
+    try:
+        trade_date = normalize_date(signal.get("trade_date"))
+        nd = compute_next_day_precursor(DATA_DIR)
+        if nd.get("available") and trade_date and nd.get("as_of_eod_date", "") > trade_date:
+            # 数据目录里出现了晚于本次盘后交易日的数据时，严格截到 trade_date
+            nd = compute_next_day_precursor(DATA_DIR, as_of_before_date=_next_calendar_day(trade_date))
+    except Exception as e:  # 预兆分只是附加信息，任何异常都不能影响原有盘后流程
+        nd = {"available": False, "reason": f"{type(e).__name__}: {e}", "as_of_eod_date": "",
+              "scores": {}, "outlook_line": f"明日三类观察热度：暂不可用（{type(e).__name__}: {e}）"}
+    signal["next_day_precursor"] = nd
+    return signal
+
+
+def _next_calendar_day(d: str) -> str:
+    return (pd.Timestamp(d) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def attach_intraday_precursor(signal: dict) -> dict:
+    """盘中信号附加预兆分层。严格只用盘中交易日之前（date < trade_date）的盘后数据。"""
+    try:
+        trade_date = normalize_date(signal.get("trade_date"))
+        if not trade_date:
+            # 没有分时交易日时，用当天日期兜底，仍然排除当日盘后数据
+            trade_date = dt.date.today().strftime("%Y-%m-%d")
+        pre = compute_next_day_precursor(DATA_DIR, as_of_before_date=trade_date)
+        return stratify_intraday_signal(signal, pre)
+    except Exception as e:
+        pre = {"available": False, "reason": f"{type(e).__name__}: {e}", "as_of_eod_date": "", "scores": {}}
+        try:
+            return stratify_intraday_signal(signal, pre)
+        except Exception:
+            return signal
+
+
 def run_eod(
     dry_run: bool = False,
     force_notify: bool = False,
@@ -171,12 +208,16 @@ def run_eod(
         "etf_details": details,
     }
 
+    with stage("计算明日预兆分"):
+        attach_next_day_precursor(signal)
+
     with stage("写入看板状态与推送"):
         save_dashboard_state(signal)
         if triggered or force_notify or dry_run:
             send_notifications(signal, dry_run=dry_run)
         else:
             print(f"[eod] {summary}（未触发高优先级告警）")
+            print(signal.get("next_day_precursor", {}).get("outlook_line", ""))
     return signal
 
 
@@ -205,6 +246,9 @@ def run_intraday(dry_run: bool = False, force_notify: bool = False) -> dict:
 
     with stage("盘中分类与写入状态"):
         signal = classify_intraday(minute_map, spot_map, hist_avg_map)
+    with stage("计算盘中预兆分层"):
+        signal = attach_intraday_precursor(signal)
+    with stage("写入盘中看板状态"):
         save_dashboard_state(signal)
 
     if signal["triggered"] or force_notify or dry_run:

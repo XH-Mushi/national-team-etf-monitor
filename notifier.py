@@ -86,6 +86,14 @@ def format_signal_markdown(signal: dict) -> tuple[str, str]:
                 f"涨跌 {item['pct_chg']:+.2f}%{flag}"
             )
 
+    if signal.get("mode") != "eod" and isinstance(signal.get("precursor"), dict):
+        pre = signal["precursor"]
+        lines.append("")
+        lines.append("#### 预兆分置信度分层（只用前一交易日及更早的盘后数据）")
+        lines.append(f"- {pre.get('summary_line', pre.get('note', ''))}")
+        if pre.get("sell_risk_flag") and pre.get("sell_risk_line"):
+            lines.append(f"- **{pre['sell_risk_line']}**")
+
     hist = load_backtest_stats(behavior)
     if hist:
         indep = hist.get("independent_stats", {})
@@ -107,6 +115,11 @@ def format_signal_markdown(signal: dict) -> tuple[str, str]:
         s20 = struct.get("csi1000_minus_hs300_20d_pct", {}).get("mean_pct")
         if s5 is not None and s20 is not None:
             lines.append(f"- **大小盘风格（中证1000−沪深300）**：T+5 均值 {s5:+.2f}% | T+20 均值 {s20:+.2f}%")
+
+    if signal.get("mode") == "eod" and isinstance(signal.get("next_day_precursor"), dict):
+        nd = signal["next_day_precursor"]
+        lines.append("")
+        lines.append(nd.get("outlook_line") or "明日三类观察热度：暂不可用")
 
     return title, "\n".join(lines)
 

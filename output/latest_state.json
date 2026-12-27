@@ -84,9 +84,40 @@
         "amount_yi": 10.94
       }
     ],
-    "updated_at": "2026-12-27 23:04:03"
+    "next_day_precursor": {
+      "available": true,
+      "as_of_eod_date": "2026-12-25",
+      "as_of_before_date": null,
+      "history_rows": 1693,
+      "scores": {
+        "defense": {
+          "score": 0.266414655017,
+          "pct": 60.7142857143,
+          "high_confidence": false,
+          "hot": false,
+          "heat": "一般"
+        },
+        "offense": {
+          "score": 0.633019039201,
+          "pct": 65.4761904762,
+          "high_confidence": false,
+          "hot": false,
+          "heat": "一般"
+        },
+        "sell": {
+          "score": -0.226762561312,
+          "pct": 59.126984127,
+          "high_confidence": false,
+          "hot": false,
+          "heat": "一般"
+        }
+      },
+      "outlook_line": "明日三类观察热度（截至 2026-12-25）：防守托底 61%（一般） | 进攻性买入 65%（一般） | 高位减持 59%（一般）",
+      "note": "预兆分只用截至 2026-12-25 收盘的盘后数据，滚动 252 日标准化，零权重拟合；仅作观察热度参考。"
+    },
+    "updated_at": "2026-12-28 00:14:14"
   },
-  "last_updated": "2026-12-27 23:04:05",
+  "last_updated": "2026-12-28 00:14:16",
   "intraday": {
     "mode": "intraday",
     "trade_date": "20261225",
@@ -217,6 +248,48 @@
         "triggered": true
       }
     ],
-    "updated_at": "2026-12-27 23:04:05"
+    "precursor": {
+      "available": true,
+      "as_of_eod_date": "2026-12-24",
+      "scores": {
+        "defense": {
+          "score": -0.273901450921,
+          "pct": 30.5555555556,
+          "high_confidence": false,
+          "hot": false,
+          "heat": "偏低"
+        },
+        "offense": {
+          "score": 0.242355754167,
+          "pct": 42.0634920635,
+          "high_confidence": false,
+          "hot": false,
+          "heat": "偏低"
+        },
+        "sell": {
+          "score": 0.1015354195,
+          "pct": 75.0,
+          "high_confidence": false,
+          "hot": false,
+          "heat": "一般"
+        }
+      },
+      "base_alert_level": "HIGH",
+      "precursor_alert_level": "MEDIUM",
+      "confidence_adjustment": {
+        "applied": true,
+        "action": "downgraded",
+        "base_alert_level": "HIGH",
+        "precursor_alert_level": "MEDIUM"
+      },
+      "sell_risk_flag": false,
+      "sell_risk_line": "",
+      "hs300_direction": "下跌",
+      "note": "防守预兆分位 31% < 80%，由 HIGH 降级为 MEDIUM",
+      "summary_line": "预兆分层（截至 2026-12-24 盘后）：原始 HIGH → 预兆调整 MEDIUM；防守 31% | 进攻 42% | 高位减持 75%。防守预兆分位 31% < 80%，由 HIGH 降级为 MEDIUM"
+    },
+    "base_alert_level": "HIGH",
+    "precursor_alert_level": "MEDIUM",
+    "updated_at": "2026-12-28 00:14:16"
   }
 }

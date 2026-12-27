@@ -16,6 +16,8 @@
 ├── monitor.py         # 实时监控入口（--mode intraday / --mode eod / --dry-run）
 ├── io_utils.py        # 原子写入工具（临时文件 + os.replace）
 ├── sina_klc_decode.js # 新浪日线解码脚本（与 akshare 相同，供主线程串行解码）
+├── precursor_features.py # 严格无前视的滚动预兆特征工程
+├── precursor_scorer.py   # 预兆打分、盘中分层与「明日三类观察热度」
 ├── tests/             # 单元与回归测试（unittest）
 ├── requirements.txt   # Python 依赖
 ├── data/              # 本地 CSV 缓存（指数日线、ETF日线、官方每日ETF份额）
@@ -85,6 +87,14 @@ export PUSHPLUS_TOKEN="xxxxxxxxxxxxxxxx"
 - `output/signals_history.json`：最近 500 条历史预警流水；
 - `output/backtest_summary.json`：2020–2026 四类行为完整统计基线。
 前端（如静态 HTML + ECharts 或 Next.js）直接读取这三个 JSON 文件即可零后端渲染实时监控看板。
+
+
+## 滚动预兆分（零前视）接入
+
+- `precursor_features.py` / `precursor_scorer.py`：基于本地 `data/` 盘后缓存，按研究口径滚动计算防守托底 / 进攻性买入 / 高位减持三类预兆分（严格只用截至目标日之前的信息）。
+- **盘中**（`monitor.py --mode intraday`）：在原有放量预警上附加置信度分层字段——`base_alert_level`（规则原始等级）、`precursor_alert_level`（预兆分层后的展示等级）、以及高位减持风险标记 `sell_risk_flag`；推送正文会写明「预兆分置信度分层」说明。原有 `alert_level` 键保持不变。
+- **盘后**（`--mode eod`）：信号附加 `next_day_precursor`，推送末行输出「明日三类观察热度」（截至当日收盘，给下一交易日的三类热度分位）。
+- 研究报告见 `output/precursor_features/feature_report.md` 与 `alert_uplift_report.md`。缺本地缓存时预兆分会优雅降级为不可用，不影响原监控流程。
 
 ## 性能优化与架构说明
 - **网络**：进程内共享 `requests.Session`（连接池、自动重试退避、连接/读取超时）。盘中模式的 10 只 ETF 分时由线程池并行拉取（最多 6 并发），腾讯分时失败时自动回退新浪 1 分钟 K 线；实时快照仍为一次批量请求，腾讯失败时回退新浪批量行情。
