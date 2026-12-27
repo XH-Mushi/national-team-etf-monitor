@@ -17,6 +17,22 @@ BEHAVIOR_ROTATION = "常态化调仓/结构轮动型"
 BEHAVIOR_NORMAL = "常规平静日"
 
 
+def _group_sum_exact(m: pd.DataFrame, col: str) -> pd.Series:
+    """按 date 分组求和（日期升序），组内保持原始行顺序，返回以日期字符串为索引的 Series。"""
+    codes, uniq = pd.factorize(m["date"], sort=True)
+    order = np.argsort(codes, kind="stable")
+    cs = codes[order]
+    vals = m[col].to_numpy()
+    if len(vals) == 0:
+        return pd.Series(dtype=float)
+    starts = np.flatnonzero(np.r_[True, cs[1:] != cs[:-1]])
+    ends = np.r_[starts[1:], len(cs)]
+    # 分组求和：逐组 np.sum（与 pandas Series.sum 对小组逐位一致）
+    v = vals[order]  # 只重排一次，避免在逐组循环里重复执行花式索引
+    sums = np.array([np.sum(v[a:b]) for a, b in zip(starts, ends)], dtype=float)
+    return pd.Series(sums, index=pd.Index([str(u) for u in uniq], name="date"))
+
+
 def build_daily_panel(
     shares_df: pd.DataFrame,
     prices_df: pd.DataFrame,
@@ -80,10 +96,11 @@ def build_daily_panel(
 
     g = m.groupby("date", sort=True)
     # 逐组求和沿用 pandas Series.sum 的原始累加顺序/算法，保证与旧版逐日 apply 的结果逐位一致
-    _series_sum = lambda s: pd.Series(s.to_numpy()).sum()
+    # 逐组用 np.sum：对每日最多 10 个值，其累加结果与 pandas Series.sum 逐位一致（已在全样本上核对），
+    # 但省去逐组构造 Series 的开销
     daily = pd.DataFrame({
-        "total_flow_yi": g["flow_yi"].agg(_series_sum),
-        "core_amount_yi": g["amount"].agg(_series_sum) / 1e8,
+        "total_flow_yi": _group_sum_exact(m, "flow_yi"),
+        "core_amount_yi": _group_sum_exact(m, "amount") / 1e8,
         "etf_count": g["flow_yi"].size(),
         "buy_etf_cnt": g["_is_buy_sync"].sum(),
         "sell_etf_cnt": g["_is_sell_sync"].sum(),

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import json
 import logging
@@ -38,6 +39,9 @@ from data_fetcher import (
     fetch_index_history,
     fetch_intraday_minutes,
     fetch_spot_quotes_qq,
+    start_etf_price_prefetch,
+    shutdown_etf_price_prefetch,
+    close_sina_decoder,
 )
 from io_utils import atomic_write_json
 
@@ -113,6 +117,9 @@ def run_eod(
     full_refresh: bool = False,
 ) -> dict:
     """执行盘后/次晨 T+1 ETF 份额确认分析。"""
+    if (refresh or full_refresh) and not full_refresh:
+        # 指数刷新期间后台预取 ETF 日线报文，缩短有缺口时的刷新耗时
+        start_etf_price_prefetch()
     with stage("加载/刷新指数日线"):
         indices = fetch_index_history(force_refresh=refresh or full_refresh, full_refresh=full_refresh)
     with stage("加载/刷新ETF日线"):
@@ -185,11 +192,13 @@ def run_intraday(dry_run: bool = False, force_notify: bool = False) -> dict:
             hist_avg_map = {str(k): float(v) for k, v in tail.groupby("code")["amount"].mean().items()}
 
     sina_syms = [item["sina"] for item in CORE_ETFS] + ["sh000300"]
-    with stage("批量获取实时快照"):
-        spot_map = fetch_spot_quotes_qq(sina_syms)
-
-    with stage("并行获取10只ETF分时"):
-        by_sym = fetch_intraday_minutes([item["sina"] for item in CORE_ETFS])
+    # 快照与分时互不依赖，放在同一线程池里同时进行（两者都是网络等待）
+    with stage("并行获取实时快照与10只ETF分时"):
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fut_spot = ex.submit(fetch_spot_quotes_qq, sina_syms)
+            fut_min = ex.submit(fetch_intraday_minutes, [item["sina"] for item in CORE_ETFS])
+            spot_map = fut_spot.result()
+            by_sym = fut_min.result()
     minute_map: Dict[str, pd.DataFrame] = {
         item["code"]: by_sym[item["sina"]] for item in CORE_ETFS if item["sina"] in by_sym
     }
@@ -235,5 +244,14 @@ def main() -> None:
         print_timing_summary(time.perf_counter() - t0)
 
 
+def _release_background_resources() -> None:
+    """退出前释放后台预取线程池与 V8 解码器，保证进程在工作完成后立即退出。"""
+    shutdown_etf_price_prefetch()
+    close_sina_decoder()
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        _release_background_resources()

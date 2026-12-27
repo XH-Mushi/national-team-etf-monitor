@@ -27,9 +27,20 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+
+# requests / urllib3 仅在真正发起网络请求时导入（约 0.05 秒），纯缓存路径不承担该开销
+requests = None  # type: ignore[assignment]
+HTTPAdapter = None  # type: ignore[assignment]
+Retry = None  # type: ignore[assignment]
+
+
+def _load_requests() -> None:
+    global requests, HTTPAdapter, Retry
+    if requests is None:
+        import requests as _rq
+        from requests.adapters import HTTPAdapter as _HA
+        from urllib3.util.retry import Retry as _RT
+        requests, HTTPAdapter, Retry = _rq, _HA, _RT
 
 from config import (
     BASE_DIR,
@@ -65,6 +76,7 @@ def get_session() -> requests.Session:
     """返回进程内共享的 requests.Session（连接池复用 TLS 连接，自动重试）。"""
     global _session
     if _session is None:
+        _load_requests()
         with _session_lock:
             if _session is None:
                 s = requests.Session()
@@ -124,6 +136,21 @@ def _decode_sina_klc(text: str) -> list:
         ctx.eval(_KLC_DECODER_JS.read_text(encoding="utf-8"))
         _decoder = ctx
     return _decoder.call("d", payload)
+
+
+def close_sina_decoder() -> None:
+    """
+    在解释器退出前主动关闭缓存的 V8 解码器。
+    py_mini_racer 的 MiniRacer.__del__ 会 join 其事件循环线程；若该对象直到解释器关闭阶段的
+    垃圾回收才被释放，join 可能永久阻塞，导致进程在打印完结果后无法退出。
+    """
+    global _decoder
+    dec, _decoder = _decoder, None
+    if dec is not None:
+        try:
+            dec.close()
+        except Exception as e:  # noqa: BLE001
+            logger.debug("关闭新浪解码器失败: %s", e)
 
 
 def _sina_kline_frame(text: str) -> pd.DataFrame:
@@ -220,6 +247,31 @@ def latest_market_bar(use_cache: bool = True) -> Tuple[Optional[str], Optional[d
     return _latest_bar_cache
 
 
+def latest_possible_completed_session(now: Optional[dt.datetime] = None) -> str:
+    """
+    不访问网络，按日历给出“最近一个可能已收盘的交易日”的上界（忽略法定节假日，故只会偏晚、不会偏早）：
+    - 工作日 15:05 之后：当天；
+    - 其他时间：今天之前最近的一个工作日。
+    若本地缓存末日 >= 该日期，则缓存必定已覆盖真实的最新交易日。
+    """
+    now = now or dt.datetime.now()
+    d = now.date()
+    if d.weekday() < 5 and now.time() >= dt.time(15, 5):
+        return d.isoformat()
+    d -= dt.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= dt.timedelta(days=1)
+    return d.isoformat()
+
+
+def _cache_written_after_close(cache_file: Path, last_date: str) -> bool:
+    try:
+        mtime = dt.datetime.fromtimestamp(cache_file.stat().st_mtime)
+    except OSError:
+        return False
+    return mtime >= dt.datetime.strptime(last_date, "%Y-%m-%d") + dt.timedelta(hours=15, minutes=5)
+
+
 def _cache_final_after_close(cache_file: Path, last_date: str, bar_ts: Optional[dt.datetime]) -> bool:
     """缓存最后一日的数据是否为收盘后写入的最终值。"""
     try:
@@ -306,6 +358,16 @@ def fetch_index_history(force_refresh: bool = False, full_refresh: bool = False)
             else:
                 result[s] = cached[s]
     else:
+        # 先按日历上界做无网络判断：所有指数缓存都已覆盖“最近可能已收盘交易日”且为收盘后写入时，直接返回
+        bound = latest_possible_completed_session()
+        if all(
+            cached[s] is not None and not cached[s].empty
+            and str(cached[s]["date"].iloc[-1]) >= bound
+            and _cache_written_after_close(DATA_DIR / f"index_{s}.csv", str(cached[s]["date"].iloc[-1]))
+            for s in MARKET_INDICES
+        ):
+            logger.info("[index] 缓存末日已覆盖最近可能交易日 %s（日历判断），跳过快照与下载", bound)
+            return {s: cached[s] for s in MARKET_INDICES}
         latest, bar_ts = latest_market_bar()
         for s in MARKET_INDICES:
             c = cached[s]
@@ -376,9 +438,72 @@ def fetch_index_history(force_refresh: bool = False, full_refresh: bool = False)
 # --------------------------------------------------------------------------------------
 # ETF 日线
 # --------------------------------------------------------------------------------------
+_etf_prefetch: Optional[Tuple[ThreadPoolExecutor, Dict[str, object]]] = None
+
+
+def start_etf_price_prefetch() -> None:
+    """
+    在刷新指数日线的同时，后台预先下载 10 只 ETF 的新浪日线原始报文（只做 HTTP，不解码）。
+    仅当 ETF 缓存按日历判断可能落后时才启动；若最终无需下载，结果直接丢弃，不影响任何输出。
+    """
+    global _etf_prefetch
+    if _etf_prefetch is not None:
+        return
+    cache_file = DATA_DIR / "etf_prices_daily.csv"
+    if not cache_file.exists():
+        return
+    try:
+        cached = pd.read_csv(cache_file, dtype={"code": str}, usecols=["date", "code"])
+        cached["code"] = cached["code"].str.zfill(6)
+        last_by_code = cached.groupby("code")["date"].max()
+        bound = latest_possible_completed_session()
+        if (
+            all(it["code"] in last_by_code.index and str(last_by_code[it["code"]]) >= bound for it in CORE_ETFS)
+            and _cache_written_after_close(cache_file, str(cached["date"].max()))
+        ):
+            return
+    except Exception as e:  # noqa: BLE001
+        logger.debug("ETF 预取判断失败，跳过预取: %s", e)
+        return
+    syms = [it["sina"] for it in CORE_ETFS]
+    ex = ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(syms)))
+    futs = {sym: ex.submit(_get, _sina_etf_url(sym), timeout=(4.0, 15.0)) for sym in syms}
+    _etf_prefetch = (ex, futs)
+
+
+def _take_etf_prefetch() -> Optional[Dict[str, object]]:
+    global _etf_prefetch
+    if _etf_prefetch is None:
+        return None
+    ex, futs = _etf_prefetch
+    _etf_prefetch = None
+    raw: Dict[str, object] = {}
+    for sym, fut in futs.items():
+        try:
+            raw[sym] = fut.result().text
+        except Exception as e:  # noqa: BLE001
+            raw[sym] = e
+    ex.shutdown(wait=False)
+    return raw
+
+
+def shutdown_etf_price_prefetch() -> None:
+    """释放已启动但未被 _download_etf_full_all 取用的预取线程池（其工作线程非守护线程，否则进程无法退出）。"""
+    global _etf_prefetch
+    if _etf_prefetch is None:
+        return
+    ex, futs = _etf_prefetch
+    _etf_prefetch = None
+    for fut in futs.values():
+        fut.cancel()
+    ex.shutdown(wait=True, cancel_futures=True)
+
+
 def _download_etf_full_all() -> pd.DataFrame:
     syms = [it["sina"] for it in CORE_ETFS]
-    raw = dict(zip(syms, _parallel_map(lambda sym: _get(_sina_etf_url(sym), timeout=(4.0, 15.0)).text, syms)))
+    raw = _take_etf_prefetch()
+    if raw is None:
+        raw = dict(zip(syms, _parallel_map(lambda sym: _get(_sina_etf_url(sym), timeout=(4.0, 15.0)).text, syms)))
     frames = []
     for item in CORE_ETFS:
         code, sym = item["code"], item["sina"]
@@ -431,9 +556,17 @@ def fetch_etf_price_history(force_refresh: bool = False, full_refresh: bool = Fa
     if not force_refresh:
         return cached
 
-    latest, bar_ts = latest_market_bar()
     last_by_code = cached.groupby("code")["date"].max()
     all_codes = [it["code"] for it in CORE_ETFS]
+    bound = latest_possible_completed_session()
+    if (
+        all(c in last_by_code.index and str(last_by_code[c]) >= bound for c in all_codes)
+        and _cache_written_after_close(cache_file, str(cached["date"].max()))
+    ):
+        logger.info("[etf_price] 缓存末日已覆盖最近可能交易日 %s（日历判断），跳过快照与下载", bound)
+        return cached
+
+    latest, bar_ts = latest_market_bar()
     up_to_date = (
         latest is not None
         and all(c in last_by_code.index and str(last_by_code[c]) >= latest for c in all_codes)
@@ -539,6 +672,7 @@ def fetch_etf_shares_history(
     new_frames = []
     if missing_sse_dates:
         print(f"[sse_shares] 需要抓取 {len(missing_sse_dates)} 个交易日...")
+        _load_requests()
         session = requests.Session()
         session.headers.update({"Referer": "http://www.sse.com.cn/", "User-Agent": HEADERS["User-Agent"]})
         adapter = HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers)

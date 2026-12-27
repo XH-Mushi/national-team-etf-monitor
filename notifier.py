@@ -12,7 +12,16 @@ from __future__ import annotations
 import json
 from typing import Optional
 
-import requests
+# requests 仅在真正向外部推送通道发送时导入；dry-run 不承担该导入开销
+requests = None  # type: ignore[assignment]
+
+
+def _load_requests():
+    global requests
+    if requests is None:
+        import requests as _rq
+        requests = _rq
+    return requests
 
 from config import NOTIFY_CONFIG, OUTPUT_DIR
 
@@ -113,6 +122,8 @@ def send_notifications(signal: dict, dry_run: bool = False) -> dict:
         print("========================================")
         results["sent"].append({"channel": "dry_run", "ok": True})
         return results
+
+    _load_requests()
 
     sc_key = NOTIFY_CONFIG.get("serverchan_key")
     if sc_key:
